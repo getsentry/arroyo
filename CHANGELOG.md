@@ -1,5 +1,11 @@
 # Changelog and versioning
 
+## 2.52.0
+
+### New Features ✨
+
+- (consumer) Add ReloadingAsyncKafkaConsumer by @lvthanh03 in [#614](https://github.com/getsentry/arroyo/pull/614)
+
 ## 2.51.0
 
 ### New Features ✨
