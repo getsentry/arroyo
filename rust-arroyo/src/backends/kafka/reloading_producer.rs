@@ -639,12 +639,10 @@ where
     /// Blocks until no messages await delivery reports, including messages
     /// buffered during a reload and those on retired clients.
     ///
-    /// Delivery failures are reported through the context and delivery
-    /// futures; `Ok(())` only means no messages remain pending. Concurrent
-    /// produce calls can extend the wait, up to the same timeout.
-    ///
-    /// Flushing the live client can delay a reload until the flush completes
-    /// or times out.
+    /// Usage of `flush_for` is intended for shutdown.
+    /// Flushing the live client can delay a reload until the flush completes, which
+    /// in turn delays concurrent produce calls. Inversely, concurrent produce calls can
+    /// delay the flush.
     ///
     /// Returns [`KafkaError::Flush`] with [`RDKafkaErrorCode::OperationTimedOut`]
     /// if messages are still pending when the timeout expires. This does not
