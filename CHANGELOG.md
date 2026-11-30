@@ -1,5 +1,12 @@
 # Changelog and versioning
 
+## 2.51.0
+
+### New Features ✨
+
+- (AsyncKafkaConsumer) Force commit settings by @lvthanh03 in [#612](https://github.com/getsentry/arroyo/pull/612)
+- (ReloadingKafkaProducer) Flush_for by @jjbayer and @codex in [#613](https://github.com/getsentry/arroyo/pull/613)
+
 ## 2.50.1
 
 ### New Features ✨
