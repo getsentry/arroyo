@@ -4,7 +4,6 @@ use super::{AssignmentCallbacks, CommitOffsets, Consumer, ConsumerError, Produce
 use crate::types::{BrokerMessage, Partition, Topic, TopicOrPartition};
 use broker::LocalBroker;
 use parking_lot::Mutex;
-use rand::prelude::*;
 use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -238,7 +237,7 @@ impl<TPayload: Send + Sync + 'static> Producer<TPayload> for LocalProducer<TPayl
                 let max_partitions = broker
                     .get_topic_partition_count(t)
                     .map_err(|_| ProducerError::ProducerErrored)?;
-                let partition = thread_rng().gen_range(0..max_partitions);
+                let partition = rand::random_range(0..max_partitions);
                 Partition::new(*t, partition)
             }
             TopicOrPartition::Partition(p) => *p,

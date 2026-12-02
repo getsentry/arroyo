@@ -3,17 +3,16 @@ use std::cmp::Eq;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use chrono::{DateTime, Utc};
-use once_cell::sync::Lazy;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq, PartialOrd, Ord)]
 pub struct Topic(&'static str);
 
 impl Topic {
     pub fn new(name: &str) -> Self {
-        static INTERNED_TOPICS: Lazy<Mutex<HashSet<String>>> = Lazy::new(Default::default);
+        static INTERNED_TOPICS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
         let mut interner = INTERNED_TOPICS.lock().unwrap();
         interner.insert(name.into());
         let interned_name = interner.get(name).unwrap();
