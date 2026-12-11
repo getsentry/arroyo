@@ -296,7 +296,8 @@ impl ReloadingKafkaProducer {
         let parsed = ConfigBlob::parse(blob).and_then(|blob| blob.producer_config(selector));
 
         match parsed {
-            Ok(config) => Ok(config),
+            // FIXME: Support topic slicing in ReloadingProducer
+            Ok(config) => Ok(config[0].clone()),
             Err(error) => {
                 // Tagged `initial` because a blob that is bad at startup and one
                 // that goes bad later are different problems: the first fails a
@@ -457,7 +458,8 @@ where
             ConfigBlob::parse(blob).and_then(|blob| blob.producer_config(&self.inner.selector));
 
         let config = match parsed {
-            Ok(config) => config,
+            // FIXME: Support topic slicing in ReloadingProducer
+            Ok(config) => config[0].clone(),
             Err(error) => {
                 // Named after the running client: a blob that does not parse
                 // has no name of its own, and what an operator needs to know is
