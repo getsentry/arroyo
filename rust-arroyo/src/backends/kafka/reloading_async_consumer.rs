@@ -528,6 +528,7 @@ mod tests {
                 "ingest-events",
                 "test",
                 format!("test-reloading-consumer-{}", uuid::Uuid::new_v4()),
+                None,
             );
             let settings = ReloadConfig {
                 probe_timeout: Duration::from_secs(2),

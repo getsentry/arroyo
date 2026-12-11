@@ -91,9 +91,11 @@ pub(super) fn blob_error_reason(error: &ConfigBlobError) -> &'static str {
     match error {
         ConfigBlobError::Malformed(_) => "malformed",
         ConfigBlobError::UnknownTopic { .. } => "unknown_topic",
+        ConfigBlobError::UnknownTopicSlice { .. } => "unknown_topic_slice",
         ConfigBlobError::UnknownCluster { .. } => "unknown_cluster",
         ConfigBlobError::MissingEnvVar { .. } => "missing_env_var",
-        ConfigBlobError::InvalidPhysicalTopic { .. } => "invalid_physical_topic",
+        ConfigBlobError::InvalidSlicedTopic { .. } => "invalid_sliced_topic",
+        ConfigBlobError::NoPhysicalTopics { .. } => "no_physical_topics",
     }
 }
 
