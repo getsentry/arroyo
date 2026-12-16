@@ -29,7 +29,8 @@
 //! can rely on that instead of on the produce call returning `Ok`.
 
 use std::error::Error;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -164,11 +165,8 @@ where
 ///
 /// Cheap to clone; clones share one underlying client and all see a reload.
 ///
-/// `C` is the rdkafka context, which is what receives delivery callbacks and
-/// client statistics. Every client this producer builds, including the ones it
-/// swaps in later, gets a clone of the context handed to the constructor, so
-/// callbacks keep firing across a reload.
-pub struct ReloadingKafkaProducer<C = NoopProducerContext>
+/// One slice of a [`ReloadingKafkaProducer`].
+struct ReloadingSliceProducer<C = NoopProducerContext>
 where
     C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone + 'static,
 {
@@ -179,7 +177,7 @@ where
 
 // Derived `Clone` would demand `C: Clone` on the handle itself, which is not
 // needed: the context lives behind the `Arc` and is never cloned by this.
-impl<C> Clone for ReloadingKafkaProducer<C>
+impl<C> Clone for ReloadingSliceProducer<C>
 where
     C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone + 'static,
 {
@@ -260,99 +258,10 @@ where
     rollouts_finished: AtomicU64,
 }
 
-impl ReloadingKafkaProducer {
-    /// Builds a producer from an initial config blob, without a custom
-    /// context.
-    ///
-    /// Pass the opaque config bytes through. `selector` chooses the topic and
-    /// application config.
-    pub fn new(
-        blob: &[u8],
-        selector: ProducerSelector,
-        settings: ReloadConfig,
-    ) -> Result<Self, ReloadError> {
-        let config = Self::resolve_initial(blob, &selector)?;
-        Self::from_resolved(config, selector, settings, NoopProducerContext)
-    }
-
-    /// Builds a producer from an already-resolved config, without a custom
-    /// context.
-    ///
-    /// For applications not yet on the central configmap that still want
-    /// reloading. Once a blob is pushed in, it takes over.
-    pub fn from_config(
-        config: KafkaConfig,
-        selector: ProducerSelector,
-        settings: ReloadConfig,
-    ) -> Result<Self, ReloadError> {
-        Self::from_config_with_context(config, selector, settings, NoopProducerContext)
-    }
-
-    /// Resolves the first config out of a blob, reporting a rejection.
-    fn resolve_initial(
-        blob: &[u8],
-        selector: &ProducerSelector,
-    ) -> Result<ResolvedClientConfig, ReloadError> {
-        let parsed = ConfigBlob::parse(blob).and_then(|blob| blob.producer_config(selector));
-
-        match parsed {
-            // FIXME: Support topic slicing in ReloadingProducer
-            Ok(config) => Ok(config[0].clone()),
-            Err(error) => {
-                // Tagged `initial` because a blob that is bad at startup and one
-                // that goes bad later are different problems: the first fails a
-                // deploy, the second leaves a pod running stale config.
-                metrics::counter!(
-                    "arroyo.producer.config_reload_rejected",
-                    "topic" => selector.topic().to_owned(),
-                    "producer_name" => UNNAMED_PRODUCER,
-                    "source" => "initial",
-                    "reason" => blob_error_reason(&error),
-                )
-                .increment(1);
-                Err(error.into())
-            }
-        }
-    }
-}
-
-impl<C> ReloadingKafkaProducer<C>
+impl<C> ReloadingSliceProducer<C>
 where
     C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone + 'static,
 {
-    /// Builds a producer from an initial config blob, with a custom context.
-    ///
-    /// The context is cloned into every client, including the ones installed
-    /// by later reloads, so delivery callbacks and statistics do not stop at a
-    /// swap.
-    pub fn new_with_context(
-        blob: &[u8],
-        selector: ProducerSelector,
-        settings: ReloadConfig,
-        context: C,
-    ) -> Result<Self, ReloadError> {
-        let config = ReloadingKafkaProducer::resolve_initial(blob, &selector)?;
-        Self::from_resolved(config, selector, settings, context)
-    }
-
-    /// Builds a producer from an already-resolved config, with a custom
-    /// context. See [`ReloadingKafkaProducer::new_with_context`].
-    ///
-    /// Produces to the selector's topic as-is, since there is no blob to map
-    /// it to a physical topic until one is pushed in.
-    pub fn from_config_with_context(
-        config: KafkaConfig,
-        selector: ProducerSelector,
-        settings: ReloadConfig,
-        context: C,
-    ) -> Result<Self, ReloadError> {
-        let config = ResolvedClientConfig {
-            config,
-            physical_topic: Topic::new(selector.topic()),
-        };
-        Self::from_resolved(config, selector, settings, context)
-    }
-
     fn from_resolved(
         config: ResolvedClientConfig,
         selector: ProducerSelector,
@@ -448,45 +357,9 @@ where
         })
     }
 
-    /// Hands a new config blob to the producer.
-    ///
-    /// Parses and hands a changed blob to the worker. Invalid blobs leave the
-    /// current client untouched. [`ReloadOutcome::Accepted`] does not mean the
-    /// config is live; watch [`ReloadingKafkaProducer::generation`].
-    pub fn push_config(&self, blob: &[u8]) -> Result<ReloadOutcome, ReloadError> {
-        let parsed =
-            ConfigBlob::parse(blob).and_then(|blob| blob.producer_config(&self.inner.selector));
-
-        let config = match parsed {
-            // FIXME: Support topic slicing in ReloadingProducer
-            Ok(config) => config[0].clone(),
-            Err(error) => {
-                // Named after the running client: a blob that does not parse
-                // has no name of its own, and what an operator needs to know is
-                // which producer is now stuck on stale config.
-                metrics::counter!(
-                    "arroyo.producer.config_reload_rejected",
-                    "topic" => self.inner.selector.topic().to_owned(),
-                    "producer_name" => self.inner.producer_name.clone(),
-                    "source" => "push",
-                    "reason" => blob_error_reason(&error),
-                )
-                .increment(1);
-                tracing::error!(
-                    topic = %self.inner.selector.topic(),
-                    %error,
-                    "could not resolve the pushed config blob, staying on the running config"
-                );
-                return Err(error.into());
-            }
-        };
-
-        Ok(self.inner.set_desired(config))
-    }
-
     /// Number of swaps so far. Useful as a metric tag to tell which config a
     /// message was produced under.
-    pub fn generation(&self) -> u64 {
+    fn generation(&self) -> u64 {
         self.inner.generation.load(Ordering::SeqCst)
     }
 
@@ -494,7 +367,7 @@ where
     ///
     /// This is the one the live client was built from a clone of, so reading
     /// state off it is valid across a reload.
-    pub fn context(&self) -> &C {
+    fn context(&self) -> &C {
         &self.inner.context
     }
 
@@ -517,7 +390,7 @@ where
     /// topic the live config maps it to. Records for any other topic are sent
     /// as-is. An explicit partition is kept across the mapping, so it has to
     /// exist on the physical topic too.
-    pub fn produce_record<K, P>(&self, record: BaseRecord<'_, K, P>) -> Result<(), ProducerError>
+    fn produce_record<K, P>(&self, record: BaseRecord<'_, K, P>) -> Result<(), ProducerError>
     where
         K: ToBytes + ?Sized,
         P: ToBytes + ?Sized,
@@ -525,7 +398,7 @@ where
         self.enqueue(record, PendingDelivery::new(None, &self.inner.pending))
     }
 
-    /// Enqueues a record like [`ReloadingKafkaProducer::produce_record`], and
+    /// Enqueues a record like [`ReloadingSliceProducer::produce_record`], and
     /// returns a future that resolves once the broker acknowledged it.
     ///
     /// The record is enqueued right away, not when the future is first
@@ -618,7 +491,7 @@ where
     ///
     /// Only meaningful at startup: a later reload can point the producer at a
     /// cluster where the topic is missing, and nothing re-checks it.
-    pub fn validate_topic(&self, topic: Topic, timeout: Duration) -> Result<(), KafkaError> {
+    fn validate_topic(&self, topic: Topic, timeout: Duration) -> Result<(), KafkaError> {
         let current = self.inner.current.read();
         let topic = if topic.as_str() == self.inner.selector.topic() {
             current.config.physical_topic
@@ -630,7 +503,7 @@ where
 
     /// Messages awaiting delivery reports, including buffered messages and
     /// messages on clients retired by a reload.
-    pub fn in_flight_count(&self) -> i32 {
+    fn in_flight_count(&self) -> i32 {
         (Arc::strong_count(&self.inner.pending) - 1)
             .try_into()
             .unwrap_or(i32::MAX)
@@ -647,7 +520,7 @@ where
     /// Returns [`KafkaError::Flush`] with [`RDKafkaErrorCode::OperationTimedOut`]
     /// if messages are still pending when the timeout expires. This does not
     /// purge them; reloads still follow their configured drain timeout.
-    pub fn flush_for(&self, timeout: Duration) -> Result<(), KafkaError> {
+    fn flush_for(&self, timeout: Duration) -> Result<(), KafkaError> {
         let deadline = Instant::now() + timeout;
 
         while self.in_flight_count() > 0 {
@@ -695,6 +568,28 @@ impl<C> Inner<C>
 where
     C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone + 'static,
 {
+    /// Resolves a pushed blob, reporting a rejection under the running client.
+    fn resolve_pushed(&self, blob: &[u8]) -> Result<Vec<ResolvedClientConfig>, ReloadError> {
+        let parsed = ConfigBlob::parse(blob).and_then(|blob| blob.producer_config(&self.selector));
+
+        parsed.map_err(|error| {
+            metrics::counter!(
+                "arroyo.producer.config_reload_rejected",
+                "topic" => self.selector.topic().to_owned(),
+                "producer_name" => self.producer_name.clone(),
+                "source" => "push",
+                "reason" => blob_error_reason(&error),
+            )
+            .increment(1);
+            tracing::error!(
+                topic = %self.selector.topic(),
+                %error,
+                "could not resolve the pushed config blob, staying on the running config"
+            );
+            error.into()
+        })
+    }
+
     /// Parks a message in the reload buffer, or rejects it when the buffer is
     /// full. Called with the read guard on `current` still held.
     fn buffer_or_reject(
@@ -1194,7 +1089,7 @@ where
     }
 }
 
-impl<C> ArroyoProducer<KafkaPayload> for ReloadingKafkaProducer<C>
+impl<C> ArroyoProducer<KafkaPayload> for ReloadingSliceProducer<C>
 where
     C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone + 'static,
 {
@@ -1218,7 +1113,7 @@ where
 //
 // Named by path: importing it would make `.produce()` ambiguous wherever this
 // module's imports are glob-imported, such as the tests below.
-impl<C> crate::backends::AsyncProducer<KafkaPayload> for ReloadingKafkaProducer<C>
+impl<C> crate::backends::AsyncProducer<KafkaPayload> for ReloadingSliceProducer<C>
 where
     C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone + 'static,
 {
@@ -1247,6 +1142,307 @@ where
     }
 }
 
+/// A reloading producer for one logical topic, which may be sliced into
+/// several physical topics.
+///
+/// Keyed messages go to slice `key % slices`, unkeyed messages are produced round-robin.
+/// Each slice has its own client and reload worker.
+///
+/// `C` is the rdkafka context, which is what receives delivery callbacks and
+/// client statistics. Every client this producer builds, including the ones it
+/// swaps in later, gets a clone of the context handed to the constructor, so
+/// callbacks keep firing across a reload.
+///
+/// Cheap to clone since clones share the same slices.
+#[derive(Clone)]
+pub struct ReloadingKafkaProducer<C = NoopProducerContext>
+where
+    C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone + 'static,
+{
+    /// Contains a list of 1 - N reloading producers, where N is the number
+    /// of underlying physical topics for the logical topic.
+    slices: Arc<[ReloadingSliceProducer<C>]>,
+    /// Counter incremented each time the producer produces a message with no key.
+    /// Used to ensure round-robin production to downstream slice producers.
+    next_unkeyed: Arc<AtomicUsize>,
+}
+
+impl ReloadingKafkaProducer {
+    /// Builds a producer from an initial config blob, without a custom
+    /// context.
+    ///
+    /// Pass the opaque config bytes through. `selector` chooses the topic and
+    /// application config.
+    pub fn new(
+        blob: &[u8],
+        selector: ProducerSelector,
+        settings: ReloadConfig,
+    ) -> Result<Self, ReloadError> {
+        Self::new_with_context(blob, selector, settings, NoopProducerContext)
+    }
+
+    /// Builds an unsliced producer from an already-resolved config, without a
+    /// custom context.
+    ///
+    /// For applications not yet on the central configmap that still want
+    /// reloading. Once a blob is pushed in, it takes over.
+    pub fn from_config(
+        config: KafkaConfig,
+        selector: ProducerSelector,
+        settings: ReloadConfig,
+    ) -> Result<Self, ReloadError> {
+        Self::from_config_with_context(config, selector, settings, NoopProducerContext)
+    }
+
+    /// Resolves the initial slice configs out of a blob, reporting a rejection.
+    fn resolve_initial(
+        blob: &[u8],
+        selector: &ProducerSelector,
+    ) -> Result<Vec<ResolvedClientConfig>, ReloadError> {
+        ConfigBlob::parse(blob)
+            .and_then(|blob| blob.producer_config(selector))
+            .map_err(|error| {
+                // Tagged `initial` because a blob that is bad at startup and one
+                // that goes bad later are different problems: the first fails a
+                // deploy, the second leaves a pod running stale config.
+                metrics::counter!(
+                    "arroyo.producer.config_reload_rejected",
+                    "topic" => selector.topic().to_owned(),
+                    "producer_name" => UNNAMED_PRODUCER,
+                    "source" => "initial",
+                    "reason" => blob_error_reason(&error),
+                )
+                .increment(1);
+                error.into()
+            })
+    }
+}
+
+impl<C> ReloadingKafkaProducer<C>
+where
+    C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone + 'static,
+{
+    /// Builds a producer from an initial config blob, with a custom context.
+    ///
+    /// The context is cloned into every client, including the ones installed
+    /// by later reloads, so delivery callbacks and statistics do not stop at a
+    /// swap.
+    pub fn new_with_context(
+        blob: &[u8],
+        selector: ProducerSelector,
+        settings: ReloadConfig,
+        context: C,
+    ) -> Result<Self, ReloadError> {
+        let configs = ReloadingKafkaProducer::resolve_initial(blob, &selector)?;
+        Self::from_resolved(configs, selector, settings, context)
+    }
+
+    /// Builds an unsliced producer from an already-resolved config, with a
+    /// custom context. See [`ReloadingKafkaProducer::new_with_context`].
+    ///
+    /// Produces to the selector's topic as-is, since there is no blob to map
+    /// it to a physical topic until one is pushed in.
+    pub fn from_config_with_context(
+        config: KafkaConfig,
+        selector: ProducerSelector,
+        settings: ReloadConfig,
+        context: C,
+    ) -> Result<Self, ReloadError> {
+        let config = ResolvedClientConfig {
+            config,
+            physical_topic: Topic::new(selector.topic()),
+        };
+        Self::from_resolved(vec![config], selector, settings, context)
+    }
+
+    fn from_resolved(
+        configs: Vec<ResolvedClientConfig>,
+        selector: ProducerSelector,
+        settings: ReloadConfig,
+        context: C,
+    ) -> Result<Self, ReloadError> {
+        let slices = configs
+            .into_iter()
+            .map(|config| {
+                ReloadingSliceProducer::from_resolved(
+                    config,
+                    selector.clone(),
+                    settings.clone(),
+                    context.clone(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(Self {
+            slices: slices.into(),
+            next_unkeyed: Arc::default(),
+        })
+    }
+
+    /// Hands a new config blob to every slice.
+    ///
+    /// The blob is resolved once, so an invalid blob leaves every slice
+    /// untouched. [`ReloadOutcome::Accepted`] does not mean the config is
+    /// live; watch [`ReloadingKafkaProducer::generation`].
+    pub fn push_config(&self, blob: &[u8]) -> Result<ReloadOutcome, ReloadError> {
+        let inner = &self.slices[0].inner;
+        let configs = inner.resolve_pushed(blob)?;
+
+        // TODO: Allow for increasing the number of slices in a sliced topic.
+        if configs.len() != self.slices.len() {
+            metrics::counter!(
+                "arroyo.producer.config_reload_rejected",
+                "topic" => inner.selector.topic().to_owned(),
+                "producer_name" => inner.producer_name.clone(),
+                "source" => "push",
+                "reason" => "slice_count_changed",
+            )
+            .increment(1);
+            let err = ReloadError::SliceCountChanged {
+                running: self.slices.len(),
+                pushed: configs.len(),
+            };
+            tracing::error!(
+                topic = %inner.selector.topic(),
+                producer_name = %inner.producer_name,
+                %err,
+                "logical topic's slice count changed, but slices can't be updated in-place (try restarting the deployment)"
+            );
+            return Err(err);
+        }
+
+        let mut outcome = ReloadOutcome::Unchanged;
+        for (slice, config) in self.slices.iter().zip(configs) {
+            if slice.inner.set_desired(config) == ReloadOutcome::Accepted {
+                outcome = ReloadOutcome::Accepted;
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Number of swaps so far, summed over all slices.
+    pub fn generation(&self) -> u64 {
+        self.slices.iter().map(|slice| slice.generation()).sum()
+    }
+
+    /// The context handed to the constructor. Every slice's clients use a
+    /// clone of it.
+    pub fn context(&self) -> &C {
+        self.slices[0].context()
+    }
+
+    /// Enqueues a record on the slice its key routes to.
+    ///
+    /// See the [`ReloadingSliceProducer`] notes on buffering during a reload: timestamps are
+    /// not preserved for records that land in the reload buffer.
+    pub fn produce_record<K, P>(&self, record: BaseRecord<'_, K, P>) -> Result<(), ProducerError>
+    where
+        K: ToBytes + ?Sized,
+        P: ToBytes + ?Sized,
+    {
+        self.slice_for(&record)?.produce_record(record)
+    }
+
+    fn produce_record_with_delivery<K, P>(&self, record: BaseRecord<'_, K, P>) -> ProducerFuture
+    where
+        K: ToBytes + ?Sized,
+        P: ToBytes + ?Sized,
+    {
+        match self.slice_for(&record) {
+            Ok(slice) => slice.produce_record_with_delivery(record),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
+    }
+
+    /// Checks a topic against the broker on every slice. The logical topic
+    /// is checked as each slice's physical topic.
+    pub fn validate_topic(&self, topic: Topic, timeout: Duration) -> Result<(), KafkaError> {
+        self.slices
+            .iter()
+            .try_for_each(|slice| slice.validate_topic(topic, timeout))
+    }
+
+    /// Messages awaiting delivery reports across all slices.
+    pub fn in_flight_count(&self) -> i32 {
+        self.slices
+            .iter()
+            .map(|slice| slice.in_flight_count())
+            .fold(0, i32::saturating_add)
+    }
+
+    /// Blocks until no slice has messages awaiting delivery reports. Intended
+    /// for shutdown - see the notes on `ReloadingSliceProducer::flush_for`.
+    pub fn flush_for(&self, timeout: Duration) -> Result<(), KafkaError> {
+        let deadline = Instant::now() + timeout;
+        self.slices.iter().try_for_each(|slice| {
+            slice.flush_for(deadline.saturating_duration_since(Instant::now()))
+        })
+    }
+
+    /// Given a message record, return the [`ReloadingSliceProducer`] that the message should be produced by.
+    /// Used to support sliced topics.
+    /// If the message is keyed, base the returned producer on `hash(key) % num_slices`.
+    /// If not, pick the producer in a round-robin fashion.
+    fn slice_for<K, P>(
+        &self,
+        record: &BaseRecord<'_, K, P>,
+    ) -> Result<&ReloadingSliceProducer<C>, ProducerError>
+    where
+        K: ToBytes + ?Sized,
+        P: ToBytes + ?Sized,
+    {
+        let slices = self.slices.len();
+        // Other topics pass through unmapped, so slicing does not apply to them.
+        if slices == 1 || record.topic != self.slices[0].inner.selector.topic() {
+            return Ok(&self.slices[0]);
+        }
+        // TODO: Allow producing to specific partitions of a sliced topic.
+        // This is needed to support the `clock-pulse` task in Sentry.
+        if record.partition.is_some() {
+            return Err(ProducerError::ProducerFailure {
+                error: "cannot produce to an explicit partition of a sliced topic".to_owned(),
+            });
+        }
+        let index = match record.key {
+            Some(key) => slice_index(key.to_bytes(), slices),
+            None => self.next_unkeyed.fetch_add(1, Ordering::Relaxed) % slices,
+        };
+        Ok(&self.slices[index])
+    }
+}
+
+fn slice_index(key: &[u8], slices: usize) -> usize {
+    // Theoretically, this hash could change between rust releases - if this becomes
+    // a concern we can just implement our own here
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    (hasher.finish() % slices as u64) as usize
+}
+
+impl<C> ArroyoProducer<KafkaPayload> for ReloadingKafkaProducer<C>
+where
+    C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone + 'static,
+{
+    fn produce(
+        &self,
+        destination: &TopicOrPartition,
+        payload: KafkaPayload,
+    ) -> Result<(), ProducerError> {
+        self.produce_record(payload.to_base_record(destination))
+    }
+}
+
+/// The same interface as [`super::producer::AsyncKafkaProducer`], so hosts can
+/// switch over without changing how they produce.
+impl<C> crate::backends::AsyncProducer<KafkaPayload> for ReloadingKafkaProducer<C>
+where
+    C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone + 'static,
+{
+    fn produce(&self, destination: &TopicOrPartition, payload: KafkaPayload) -> ProducerFuture {
+        self.produce_record_with_delivery(payload.to_base_record(destination))
+    }
+}
+
 /// Points a destination on the logical topic at its physical topic. Any other
 /// topic passes through: the mapping covers only the topic this producer serves.
 fn to_physical(destination: TopicOrPartition, logical: &str, physical: Topic) -> TopicOrPartition {
@@ -1264,6 +1460,51 @@ fn to_physical(destination: TopicOrPartition, logical: &str, physical: Topic) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The slice producer is only built by `ReloadingKafkaProducer` outside tests.
+    impl ReloadingSliceProducer {
+        fn new(
+            blob: &[u8],
+            selector: ProducerSelector,
+            settings: ReloadConfig,
+        ) -> Result<Self, ReloadError> {
+            Self::new_with_context(blob, selector, settings, NoopProducerContext)
+        }
+
+        fn from_config(
+            config: KafkaConfig,
+            selector: ProducerSelector,
+            settings: ReloadConfig,
+        ) -> Result<Self, ReloadError> {
+            let physical_topic = Topic::new(selector.topic());
+            Self::from_resolved(
+                ResolvedClientConfig {
+                    config,
+                    physical_topic,
+                },
+                selector,
+                settings,
+                NoopProducerContext,
+            )
+        }
+    }
+
+    impl<C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone + 'static> ReloadingSliceProducer<C> {
+        fn new_with_context(
+            blob: &[u8],
+            selector: ProducerSelector,
+            settings: ReloadConfig,
+            context: C,
+        ) -> Result<Self, ReloadError> {
+            let config = ReloadingKafkaProducer::resolve_initial(blob, &selector)?.swap_remove(0);
+            Self::from_resolved(config, selector, settings, context)
+        }
+
+        fn push_config(&self, blob: &[u8]) -> Result<ReloadOutcome, ReloadError> {
+            let config = self.inner.resolve_pushed(blob)?.swap_remove(0);
+            Ok(self.inner.set_desired(config))
+        }
+    }
     use rdkafka::message::{Header, OwnedHeaders};
     use rdkafka::mocking::MockCluster;
     use rdkafka::{ClientContext, Message};
@@ -1279,7 +1520,7 @@ mod tests {
     #[test]
     fn test_flush_for_waits_for_delivery_reports() {
         let cluster = MockCluster::new(1).unwrap();
-        let producer = ReloadingKafkaProducer::new_with_context(
+        let producer = ReloadingSliceProducer::new_with_context(
             &lingering_blob(&cluster.bootstrap_servers(), "all"),
             selector(),
             settings(),
@@ -1385,7 +1626,7 @@ mod tests {
         let old_cluster = MockCluster::new(1).unwrap();
         old_cluster.broker_down(-1).unwrap();
         let new_cluster = MockCluster::new(1).unwrap();
-        let producer = ReloadingKafkaProducer::new(
+        let producer = ReloadingSliceProducer::new(
             &blob(&old_cluster.bootstrap_servers(), "all"),
             selector(),
             ReloadConfig {
@@ -1440,7 +1681,7 @@ mod tests {
                 "\"acks\": \"all\"",
                 "\"acks\": \"all\", \"message.max.bytes\": \"1000\"",
             );
-        let producer = ReloadingKafkaProducer::new(
+        let producer = ReloadingSliceProducer::new(
             small.as_bytes(),
             selector(),
             ReloadConfig {
@@ -1466,7 +1707,7 @@ mod tests {
         let old_cluster = MockCluster::new(1).unwrap();
         old_cluster.broker_down(-1).unwrap();
         let new_cluster = MockCluster::new(1).unwrap();
-        let producer = ReloadingKafkaProducer::new_with_context(
+        let producer = ReloadingSliceProducer::new_with_context(
             &blob(&old_cluster.bootstrap_servers(), "all"),
             selector(),
             ReloadConfig {
@@ -1537,7 +1778,7 @@ mod tests {
 
     #[track_caller]
     fn await_generation<C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone>(
-        producer: &ReloadingKafkaProducer<C>,
+        producer: &ReloadingSliceProducer<C>,
         generation: u64,
     ) {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -1554,7 +1795,7 @@ mod tests {
     /// Waits for post-install drain and drop work to finish.
     #[track_caller]
     fn await_rollout<C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone>(
-        producer: &ReloadingKafkaProducer<C>,
+        producer: &ReloadingSliceProducer<C>,
         rollouts: u64,
     ) {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -1566,7 +1807,7 @@ mod tests {
 
     #[track_caller]
     fn wait_until_probing<C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone>(
-        producer: &ReloadingKafkaProducer<C>,
+        producer: &ReloadingSliceProducer<C>,
     ) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while producer.inner.probe_gate.lock().is_some() {
@@ -1577,7 +1818,7 @@ mod tests {
 
     #[track_caller]
     fn assert_stays_at_generation<C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone>(
-        producer: &ReloadingKafkaProducer<C>,
+        producer: &ReloadingSliceProducer<C>,
         generation: u64,
     ) {
         std::thread::sleep(Duration::from_millis(300));
@@ -1588,8 +1829,8 @@ mod tests {
         ProducerSelector::new("ingest-events", "relay")
     }
 
-    fn producer(servers: &str) -> ReloadingKafkaProducer {
-        ReloadingKafkaProducer::new(&blob(servers, "all"), selector(), settings()).unwrap()
+    fn producer(servers: &str) -> ReloadingSliceProducer {
+        ReloadingSliceProducer::new(&blob(servers, "all"), selector(), settings()).unwrap()
     }
 
     #[test]
@@ -1675,7 +1916,7 @@ mod tests {
     fn test_failed_probe_is_superseded_by_a_good_config() {
         let cluster = MockCluster::new(1).unwrap();
         let servers = cluster.bootstrap_servers();
-        let producer = ReloadingKafkaProducer::new(
+        let producer = ReloadingSliceProducer::new(
             &blob(&servers, "all"),
             selector(),
             ReloadConfig {
@@ -1817,7 +2058,7 @@ mod tests {
         let cluster = MockCluster::new(1).unwrap();
         let servers = cluster.bootstrap_servers();
         let producer =
-            ReloadingKafkaProducer::new(&lingering_blob(&servers, "all"), selector(), settings())
+            ReloadingSliceProducer::new(&lingering_blob(&servers, "all"), selector(), settings())
                 .unwrap();
         let destination = TopicOrPartition::Topic(crate::types::Topic::new("ingest-events"));
 
@@ -1860,7 +2101,7 @@ mod tests {
         let cluster = MockCluster::new(1).unwrap();
         let servers = cluster.bootstrap_servers();
 
-        let producer = ReloadingKafkaProducer::new(
+        let producer = ReloadingSliceProducer::new(
             &blob("127.0.0.1:1", "all"),
             selector(),
             ReloadConfig {
@@ -2100,7 +2341,7 @@ mod tests {
     fn test_revert_stops_the_probe_retry_loop() {
         let cluster = MockCluster::new(1).unwrap();
         let servers = cluster.bootstrap_servers();
-        let producer = ReloadingKafkaProducer::new(
+        let producer = ReloadingSliceProducer::new(
             &blob(&servers, "all"),
             selector(),
             ReloadConfig {
@@ -2178,7 +2419,7 @@ mod tests {
     }
 
     fn start_buffering<C: RdkafkaProducerContext<DeliveryOpaque = ()> + Clone>(
-        producer: &ReloadingKafkaProducer<C>,
+        producer: &ReloadingSliceProducer<C>,
     ) {
         producer.inner.current.write().buffer = Some(Mutex::new(Vec::new()));
     }
@@ -2223,7 +2464,7 @@ mod tests {
     fn test_buffer_full_is_reported_to_the_caller() {
         let cluster = MockCluster::new(1).unwrap();
         let servers = cluster.bootstrap_servers();
-        let producer = ReloadingKafkaProducer::new(
+        let producer = ReloadingSliceProducer::new(
             &blob(&servers, "all"),
             selector(),
             ReloadConfig {
@@ -2282,7 +2523,7 @@ mod tests {
     fn test_ignoring_ordering_still_drains_the_retired_client() {
         let cluster = MockCluster::new(1).unwrap();
         let servers = cluster.bootstrap_servers();
-        let producer = ReloadingKafkaProducer::new(
+        let producer = ReloadingSliceProducer::new(
             &lingering_blob(&servers, "all"),
             selector(),
             ReloadConfig {
@@ -2371,7 +2612,7 @@ mod tests {
         let cluster = MockCluster::new(1).unwrap();
         let servers = cluster.bootstrap_servers();
         let delivered = Arc::new(AtomicU64::new(0));
-        let producer = ReloadingKafkaProducer::new_with_context(
+        let producer = ReloadingSliceProducer::new_with_context(
             &blob(&servers, "all"),
             selector(),
             settings(),
@@ -2528,7 +2769,7 @@ mod tests {
         let cluster = MockCluster::new(1).unwrap();
         let servers = cluster.bootstrap_servers();
         let context = CountingContext::default();
-        let producer = ReloadingKafkaProducer::new_with_context(
+        let producer = ReloadingSliceProducer::new_with_context(
             &blob(&servers, "all"),
             selector(),
             settings(),
@@ -2602,7 +2843,7 @@ mod tests {
     fn test_delivery_future_resolves_on_delivery() {
         let cluster = MockCluster::new(1).unwrap();
         let context = CountingContext::default();
-        let producer = ReloadingKafkaProducer::new_with_context(
+        let producer = ReloadingSliceProducer::new_with_context(
             &blob(&cluster.bootstrap_servers(), "all"),
             selector(),
             settings(),
@@ -2621,7 +2862,7 @@ mod tests {
     fn test_async_producer_waits_for_delivery() {
         let cluster = MockCluster::new(1).unwrap();
         let context = CountingContext::default();
-        let producer = ReloadingKafkaProducer::new_with_context(
+        let producer = ReloadingSliceProducer::new_with_context(
             &blob(&cluster.bootstrap_servers(), "all"),
             selector(),
             settings(),
@@ -2651,7 +2892,7 @@ mod tests {
                     .collect(),
             ),
         );
-        let producer = ReloadingKafkaProducer::from_config(config, selector(), settings()).unwrap();
+        let producer = ReloadingSliceProducer::from_config(config, selector(), settings()).unwrap();
 
         let result =
             futures::executor::block_on(producer.produce_record_with_delivery(delivery_record()));
@@ -2756,7 +2997,7 @@ mod tests {
     fn test_delivery_future_reports_a_purged_message() {
         let cluster = MockCluster::new(1).unwrap();
         let servers = cluster.bootstrap_servers();
-        let producer = ReloadingKafkaProducer::new(
+        let producer = ReloadingSliceProducer::new(
             &blob("127.0.0.1:1", "all"),
             selector(),
             ReloadConfig {
@@ -2798,5 +3039,141 @@ mod tests {
             matches!(result, Err(ProducerError::ProducerFailure { .. })),
             "{result:?}"
         );
+    }
+
+    fn sliced_blob(servers: &str, linger_ms: u32, slices: usize) -> Vec<u8> {
+        let topics: Vec<_> = (0..slices)
+            .map(|i| format!(r#"{{"cluster": "events", "topic_name_override": "ingest-events-{i}", "slice_id": {i}}}"#))
+            .collect();
+        format!(
+            r#"{{
+                "clusters": {{"events": {{"config": {{"bootstrap.servers": "{servers}", "linger.ms": "{linger_ms}"}}}}}},
+                "topics": {{"ingest-events": {{"physical_topics": [{}]}}}}
+            }}"#,
+            topics.join(",")
+        )
+        .into_bytes()
+    }
+
+    fn sliced_producer() -> (
+        MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
+        ReloadingKafkaProducer,
+    ) {
+        let cluster = MockCluster::new(1).unwrap();
+        for topic in ["ingest-events-0", "ingest-events-1"] {
+            cluster.create_topic(topic, 1, 1).unwrap();
+        }
+        let blob = sliced_blob(&cluster.bootstrap_servers(), 60_000, 2);
+        let producer = ReloadingKafkaProducer::new(&blob, selector(), settings()).unwrap();
+        (cluster, producer)
+    }
+
+    #[test]
+    fn test_slice_index_is_stable_and_spreads_keys() {
+        assert_eq!(slice_index(b"key", 8), slice_index(b"key", 8));
+        let used: std::collections::HashSet<_> = (0..100)
+            .map(|i| slice_index(i.to_string().as_bytes(), 8))
+            .collect();
+        assert_eq!(used.len(), 8);
+    }
+
+    #[test]
+    fn test_sliced_producer_routes_by_key_and_round_robins_unkeyed() {
+        let (_cluster, producer) = sliced_producer();
+        let topic = TopicOrPartition::Topic(Topic::new("ingest-events"));
+        let slice_1_key = (0..)
+            .map(|i: u32| i.to_string().into_bytes())
+            .find(|key| slice_index(key, 2) == 1)
+            .unwrap();
+        for key in [Some(&slice_1_key), Some(&slice_1_key), None, None] {
+            let key = key.cloned();
+            producer
+                .produce(&topic, KafkaPayload::new(key, None, Some(b"x".to_vec())))
+                .unwrap();
+        }
+
+        let in_flight: Vec<_> = producer
+            .slices
+            .iter()
+            .map(|slice| slice.in_flight_count())
+            .collect();
+        assert_eq!(in_flight, [1, 3]);
+    }
+
+    #[test]
+    fn test_sliced_producer_rejects_an_explicit_partition() {
+        let (_cluster, producer) = sliced_producer();
+        let partition = TopicOrPartition::Partition(Partition::new(Topic::new("ingest-events"), 0));
+        assert!(producer
+            .produce(&partition, KafkaPayload::new(None, None, None))
+            .is_err());
+        let delivery = crate::backends::AsyncProducer::produce(
+            &producer,
+            &partition,
+            KafkaPayload::new(None, None, None),
+        );
+        assert!(matches!(
+            futures::FutureExt::now_or_never(delivery),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn test_sliced_producer_passes_other_topics_through_slice_0() {
+        let (_cluster, producer) = sliced_producer();
+        let other = TopicOrPartition::Partition(Partition::new(Topic::new("other-topic"), 0));
+        producer
+            .produce(&other, KafkaPayload::new(None, None, Some(b"x".to_vec())))
+            .unwrap();
+        assert_eq!(producer.slices[0].in_flight_count(), 1);
+    }
+
+    #[test]
+    fn test_unsliced_producer_keeps_explicit_partitions() {
+        let cluster = MockCluster::new(1).unwrap();
+        let producer = ReloadingKafkaProducer::new(
+            &blob(&cluster.bootstrap_servers(), "all"),
+            selector(),
+            settings(),
+        )
+        .unwrap();
+        let partition = TopicOrPartition::Partition(Partition::new(Topic::new("ingest-events"), 0));
+        producer
+            .produce(
+                &partition,
+                KafkaPayload::new(None, None, Some(b"x".to_vec())),
+            )
+            .unwrap();
+        producer.flush_for(Duration::from_secs(15)).unwrap();
+    }
+
+    #[test]
+    fn test_push_reaches_every_slice_and_keeps_the_slice_count() {
+        let (cluster, producer) = sliced_producer();
+        let servers = cluster.bootstrap_servers();
+
+        assert!(matches!(
+            producer.push_config(&sliced_blob(&servers, 60_000, 1)),
+            Err(ReloadError::SliceCountChanged {
+                running: 2,
+                pushed: 1
+            })
+        ));
+        assert_eq!(
+            producer
+                .push_config(&sliced_blob(&servers, 60_000, 2))
+                .unwrap(),
+            ReloadOutcome::Unchanged
+        );
+        assert_eq!(
+            producer.push_config(&sliced_blob(&servers, 5, 2)).unwrap(),
+            ReloadOutcome::Accepted
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while producer.generation() < 2 {
+            assert!(Instant::now() < deadline, "both slices should swap");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

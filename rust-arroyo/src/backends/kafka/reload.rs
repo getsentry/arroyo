@@ -72,6 +72,10 @@ pub enum ReloadError {
 
     #[error("could not spawn the config reload worker")]
     WorkerSpawn(#[source] std::io::Error),
+
+    // TODO: Allow changing the number of slices in a sliced topic at runtime
+    #[error("pushed config has {pushed} slices but the producer runs {running} - restart the client to change the slice count")]
+    SliceCountChanged { running: usize, pushed: usize },
 }
 
 pub(super) struct ReloadState {
