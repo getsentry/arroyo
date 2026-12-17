@@ -24,7 +24,7 @@ use sentry_arroyo::types::{BrokerMessage, Message, Partition, Topic};
 
 const REDUCE_MODULE: &str = "sentry_arroyo::processing::strategies::reduce";
 const DLQ_MODULE: &str = "sentry_arroyo::processing::dlq";
-const RELOADING_PRODUCER_MODULE: &str = "sentry_arroyo::backends::kafka::reloading_producer";
+const RELOADING_PRODUCER_MODULE: &str = "sentry_arroyo::backends::kafka::reloading_producer::slice";
 const PRODUCER_MODULE: &str = "sentry_arroyo::backends::kafka::producer";
 const STATISTICS_MODULE: &str = "sentry_arroyo::backends::kafka::producer::statistics";
 
