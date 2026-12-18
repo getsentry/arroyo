@@ -14,8 +14,10 @@ path = "rust-arroyo/src/lib.rs"
 
 [features]
 ssl = ["rdkafka/ssl"]
+ssl-vendored = ["rdkafka/ssl-vendored"]
 gssapi = ["rdkafka/gssapi"]
 zstd = ["rdkafka/zstd"]
+libz-static = ["rdkafka/libz-static"]
 pull = []
 
 [dependencies]
