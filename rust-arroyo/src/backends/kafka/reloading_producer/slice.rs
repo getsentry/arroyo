@@ -29,6 +29,7 @@
 //! old client resolves with the purge error. Hosts that must not lose messages
 //! can rely on that instead of on the produce call returning `Ok`.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -38,7 +39,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use rdkafka::client::{ClientContext, OAuthToken};
 use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
-use rdkafka::message::ToBytes;
+use rdkafka::message::{Message, ToBytes};
 use rdkafka::producer::{BaseRecord, DeliveryResult, ProducerContext as RdkafkaProducerContext};
 use tokio::sync::oneshot;
 
@@ -48,26 +49,44 @@ use super::super::reload::{
     blob_error_reason, config_eq, superseded, ReloadConfig, ReloadError, ReloadOutcome, ReloadState,
 };
 use super::super::types::{Headers, KafkaPayload};
+use super::{DeliveryCallback, DeliveryReport};
 use crate::backends::{Producer as ArroyoProducer, ProducerError, ProducerFuture};
 use crate::metrics;
 use crate::types::{Partition, Topic, TopicOrPartition};
 
-/// Receives the delivery report of one message.
-type DeliverySender = oneshot::Sender<Result<(), ProducerError>>;
-
 /// Keeps a message counted through buffering, delivery, or rejection, even
 /// after the client that accepted it has been replaced.
 struct PendingDelivery {
-    sender: Option<DeliverySender>,
+    sender: Option<DeliveryCallback>,
     _pending: Arc<()>,
 }
 
 impl PendingDelivery {
-    fn new(sender: Option<DeliverySender>, pending: &Arc<()>) -> Box<Self> {
+    fn new(sender: Option<DeliveryCallback>, pending: &Arc<()>) -> Box<Self> {
         Box::new(Self {
             sender,
             _pending: Arc::clone(pending),
         })
+    }
+
+    /// Drops the delivery target for a message whose produce call returns an
+    /// error, so nobody is told twice.
+    fn disarm(&mut self) {
+        self.sender = None;
+    }
+}
+
+/// A message that was accepted but is dropped without a report, e.g. while
+/// still buffered when the producer shuts down, must not leave its caller
+/// waiting forever.
+impl Drop for PendingDelivery {
+    fn drop(&mut self) {
+        fail_delivery(
+            self.sender.take(),
+            ProducerError::ProducerFailure {
+                error: "message was dropped without a delivery report".to_owned(),
+            },
+        );
     }
 }
 
@@ -75,10 +94,9 @@ impl PendingDelivery {
 type Delivery = Box<PendingDelivery>;
 
 /// Reports an error to whoever waits for this message's delivery.
-fn fail_delivery(delivery: Option<DeliverySender>, error: ProducerError) {
+fn fail_delivery(delivery: Option<DeliveryCallback>, error: ProducerError) {
     if let Some(sender) = delivery {
-        // The receiver may be gone already; nobody is waiting then.
-        let _ = sender.send(Err(error));
+        sender(Err(error));
     }
 }
 
@@ -127,11 +145,15 @@ where
 
         if let Some(sender) = delivery.sender.take() {
             let result = match delivery_result {
-                Ok(_) => Ok(()),
+                Ok(message) => Ok(DeliveryReport {
+                    topic: message.topic().to_owned(),
+                    partition: message.partition(),
+                    offset: message.offset(),
+                    timestamp_ms: message.timestamp().to_millis(),
+                }),
                 Err((error, _)) => Err(error.clone().into()),
             };
-            // The receiver may be gone already; nobody is waiting then.
-            let _ = sender.send(result);
+            sender(result);
         }
     }
 }
@@ -416,9 +438,12 @@ where
         P: ToBytes + ?Sized,
     {
         let (sender, receiver) = oneshot::channel();
-        let enqueued = self.enqueue(
+        let enqueued = self.produce_record_with_callback(
             record,
-            PendingDelivery::new(Some(sender), &self.inner.pending),
+            Box::new(move |result: Result<DeliveryReport, ProducerError>| {
+                // The receiver may be gone already; nobody is waiting then.
+                let _ = sender.send(result.map(|_| ()));
+            }),
         );
 
         Box::pin(async move {
@@ -429,6 +454,29 @@ where
                 })
             })
         })
+    }
+
+    /// Enqueues a record like [`ReloadingSliceProducer::produce_record`], and
+    /// calls `callback` with its delivery report. See
+    /// [`super::ReloadingKafkaProducer::produce_with_callback`].
+    pub(super) fn produce_record_with_callback<K, P>(
+        &self,
+        record: BaseRecord<'_, K, P>,
+        callback: DeliveryCallback,
+    ) -> Result<(), ProducerError>
+    where
+        K: ToBytes + ?Sized,
+        P: ToBytes + ?Sized,
+    {
+        self.enqueue(
+            record,
+            PendingDelivery::new(Some(callback), &self.inner.pending),
+        )
+    }
+
+    /// The client config of the live client.
+    pub(super) fn client_config(&self) -> HashMap<String, String> {
+        self.inner.current.read().config.config.config_map().clone()
     }
 
     fn enqueue<K, P>(
@@ -451,9 +499,14 @@ where
             if record.topic == self.inner.selector.topic() {
                 record.topic = current.config.physical_topic.as_str();
             }
-            // On an immediate error the caller gets it from here, and the
-            // dropped sender is never read.
-            return current.producer.produce_record(record);
+            // On an immediate error the caller gets it from here.
+            return current
+                .producer
+                .try_produce_record(record)
+                .map_err(|(error, mut record)| {
+                    record.delivery_opaque.disarm();
+                    error.into()
+                });
         };
 
         // Buffer under the logical topic and map it on replay: the config the
@@ -463,14 +516,16 @@ where
         // partition chosen by the key on replay, not the one asked for.
         let topic = Topic::new(record.topic);
         let destination = match record.partition {
-            Some(index) => TopicOrPartition::Partition(Partition::new(
-                topic,
-                index
-                    .try_into()
-                    .map_err(|_| ProducerError::ProducerFailure {
+            Some(index) => match index.try_into() {
+                Ok(index) => TopicOrPartition::Partition(Partition::new(topic, index)),
+                Err(_) => {
+                    let mut delivery = delivery;
+                    delivery.disarm();
+                    return Err(ProducerError::ProducerFailure {
                         error: format!("partition {index} is out of range"),
-                    })?,
-            )),
+                    });
+                }
+            },
             None => TopicOrPartition::Topic(topic),
         };
 
@@ -603,11 +658,12 @@ where
     fn buffer_or_reject(
         &self,
         buffer: &Mutex<Vec<Buffered>>,
-        message: Buffered,
+        mut message: Buffered,
     ) -> Result<(), ProducerError> {
         let mut buffer = buffer.lock();
 
         if buffer.len() >= self.settings.max_buffered_messages {
+            message.delivery.disarm();
             metrics::counter!(
                 "arroyo.producer.config_reload_buffer_full",
                 "topic" => self.selector.topic().to_owned(),
@@ -2747,6 +2803,76 @@ mod tests {
         assert!(
             matches!(result, Err(ProducerError::ProducerFailure { .. })),
             "{result:?}"
+        );
+    }
+
+    type CallbackReceiver = std::sync::mpsc::Receiver<Result<DeliveryReport, ProducerError>>;
+
+    fn produce_with_callback(
+        producer: &ReloadingSliceProducer,
+        record: BaseRecord<'_, [u8], [u8]>,
+    ) -> (Result<(), ProducerError>, CallbackReceiver) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let result = producer.produce_record_with_callback(
+            record,
+            Box::new(move |report| sender.send(report).unwrap()),
+        );
+        (result, receiver)
+    }
+
+    /// A rejected produce call reports through its return value only.
+    #[test]
+    fn test_callback_is_not_called_for_a_rejected_message() {
+        let cluster = MockCluster::new(1).unwrap();
+        let producer = ReloadingSliceProducer::new(
+            &blob(&cluster.bootstrap_servers(), "all"),
+            selector(),
+            ReloadConfig {
+                max_buffered_messages: 0,
+                ..settings()
+            },
+        )
+        .unwrap();
+
+        let (result, unbuffered) =
+            produce_with_callback(&producer, delivery_record().payload(&[0u8; 2_000_000]));
+        assert!(result.is_err());
+
+        start_buffering(&producer);
+        let (result, out_of_range) =
+            produce_with_callback(&producer, delivery_record().partition(i32::MAX));
+        assert!(result.is_err());
+        let (result, buffer_full) = produce_with_callback(&producer, delivery_record());
+        assert!(result.is_err());
+
+        for receiver in [unbuffered, out_of_range, buffer_full] {
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            ));
+        }
+    }
+
+    /// A message still buffered when the producer goes away is reported, so
+    /// nobody waits for it forever.
+    #[test]
+    fn test_callback_reports_a_message_dropped_from_the_buffer() {
+        let cluster = MockCluster::new(1).unwrap();
+        let producer = producer(&cluster.bootstrap_servers());
+        start_buffering(&producer);
+
+        let (result, receiver) = produce_with_callback(&producer, delivery_record());
+        result.unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        drop(producer);
+        let report = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert!(
+            matches!(report, Err(ProducerError::ProducerFailure { .. })),
+            "{report:?}"
         );
     }
 }

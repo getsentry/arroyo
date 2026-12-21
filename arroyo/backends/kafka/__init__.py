@@ -5,6 +5,7 @@ from .configuration import (
 )
 from .consumer import ConfluentProducer, KafkaConsumer, KafkaPayload, KafkaProducer
 from .producer import FutureTrackingProducer
+from .reloading_producer import ProduceError, ReloadingKafkaProducer
 
 __all__ = [
     "build_kafka_configuration",
@@ -15,4 +16,6 @@ __all__ = [
     "KafkaConsumer",
     "KafkaPayload",
     "KafkaProducer",
+    "ProduceError",
+    "ReloadingKafkaProducer",
 ]
