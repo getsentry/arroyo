@@ -1,0 +1,24 @@
+[package]
+name = "sentry_arroyo_py"
+version = "2.52.0"
+authors = ["Sentry <oss@sentry.io>"]
+description = "Python bindings for the Rust parts of Arroyo, shipped inside the sentry-arroyo wheel."
+repository = "https://github.com/getsentry/arroyo"
+license = "Apache-2.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "_rust"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Same ranges as sentry_arroyo, so both resolve to one copy and the recorder
+# and subscriber installed here see what sentry_arroyo emits.
+metrics = ">=0.24,<0.26"
+tracing = "0.1.40"
+parking_lot = "0.13.0"
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
+sentry_arroyo = { path = "..", features = ["ssl-vendored", "libz-static", "zstd"] }
+serde_json = "1.0.81"
+tracing-subscriber = { version = "0.3.18", default-features = false, features = ["registry", "std"] }

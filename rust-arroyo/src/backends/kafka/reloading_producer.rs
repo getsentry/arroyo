@@ -15,6 +15,7 @@
 //! away from applications by delegating each produced message to one of the underlying
 //! slice producers via [`ReloadingKafkaProducer::slice_for`].
 
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -35,6 +36,21 @@ use crate::types::{Topic, TopicOrPartition};
 
 mod slice;
 use slice::ReloadingSliceProducer;
+
+/// Where and when the broker stored a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryReport {
+    /// The physical topic the message was written to.
+    pub topic: String,
+    pub partition: i32,
+    pub offset: i64,
+    /// Message timestamp in milliseconds since the epoch, if the broker
+    /// reported one.
+    pub timestamp_ms: Option<i64>,
+}
+
+/// Receives the delivery report of one message.
+type DeliveryCallback = Box<dyn FnOnce(Result<DeliveryReport, ProducerError>) + Send + Sync>;
 
 /// A reloading producer for one logical topic, which may be sliced into
 /// several physical topics.
@@ -235,6 +251,35 @@ where
         P: ToBytes + ?Sized,
     {
         self.slice_for(&record)?.produce_record(record)
+    }
+
+    /// Enqueues a message and calls `on_delivery` with its delivery report.
+    ///
+    /// `on_delivery` is called exactly once if this returns `Ok`, and never if
+    /// it returns `Err`. It runs on an rdkafka or reload worker thread, so it
+    /// must return quickly and must not block on this producer.
+    ///
+    /// It receives an error if delivery failed, or if the message was purged
+    /// because a reload or shutdown dropped its client before it was delivered.
+    pub fn produce_with_callback<F>(
+        &self,
+        destination: &TopicOrPartition,
+        payload: KafkaPayload,
+        on_delivery: F,
+    ) -> Result<(), ProducerError>
+    where
+        F: FnOnce(Result<DeliveryReport, ProducerError>) + Send + Sync + 'static,
+    {
+        let record = payload.to_base_record(destination);
+        self.slice_for(&record)?
+            .produce_record_with_callback(record, Box::new(on_delivery))
+    }
+
+    /// The client config the live client of the first slice was built with.
+    ///
+    /// Changes when a reload swaps the client.
+    pub fn client_config(&self) -> HashMap<String, String> {
+        self.slices[0].client_config()
     }
 
     fn produce_record_with_delivery<K, P>(&self, record: BaseRecord<'_, K, P>) -> ProducerFuture
@@ -452,6 +497,70 @@ mod tests {
             )
             .unwrap();
         producer.flush_for(Duration::from_secs(15)).unwrap();
+    }
+
+    #[test]
+    fn test_callback_reports_the_physical_topic() {
+        let cluster = MockCluster::new(1).unwrap();
+        for topic in ["ingest-events-0", "ingest-events-1"] {
+            cluster.create_topic(topic, 1, 1).unwrap();
+        }
+        let producer = ReloadingKafkaProducer::new(
+            &sliced_blob(&cluster.bootstrap_servers(), 0, 2),
+            selector(),
+            ReloadConfig::default(),
+        )
+        .unwrap();
+        let slice_1_key = (0..)
+            .map(|i: u32| i.to_string().into_bytes())
+            .find(|key| slice_index(key, 2) == 1)
+            .unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let sender = sender.clone();
+            producer
+                .produce_with_callback(
+                    &TopicOrPartition::Topic(Topic::new("ingest-events")),
+                    KafkaPayload::new(Some(slice_1_key.clone()), None, Some(b"x".to_vec())),
+                    move |result| sender.send(result).unwrap(),
+                )
+                .unwrap();
+        }
+
+        let mut reports: Vec<_> = (0..2)
+            .map(|_| {
+                receiver
+                    .recv_timeout(Duration::from_secs(15))
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        reports.sort_by_key(|report| report.offset);
+        assert_eq!(
+            reports
+                .iter()
+                .map(|report| (report.topic.as_str(), report.partition, report.offset))
+                .collect::<Vec<_>>(),
+            [("ingest-events-1", 0, 0), ("ingest-events-1", 0, 1)]
+        );
+        assert!(reports.iter().all(|report| report.timestamp_ms.is_some()));
+    }
+
+    #[test]
+    fn test_callback_is_not_called_when_produce_fails() {
+        let (_cluster, producer) = sliced_producer();
+        let partition = TopicOrPartition::Partition(Partition::new(Topic::new("ingest-events"), 0));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        assert!(producer
+            .produce_with_callback(&partition, KafkaPayload::new(None, None, None), move |r| {
+                sender.send(r).unwrap()
+            })
+            .is_err());
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_secs(1)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 
     #[test]

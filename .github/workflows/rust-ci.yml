@@ -20,6 +20,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
       - run: cargo check
       - run: cargo check --features pull
+      - run: cargo check -p sentry_arroyo_py
       - run: cargo fmt --check
 
   test:

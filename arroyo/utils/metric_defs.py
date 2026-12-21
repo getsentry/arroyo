@@ -184,4 +184,44 @@ MetricName = Literal[
     # Counter: Incremented when backpressure is hit during join() in the
     # Buffer strategy.
     "arroyo.strategies.buffer.join.backpressure",
+    # The following metrics are emitted by ReloadingKafkaProducer, which is
+    # implemented in Rust. All are tagged by topic and producer_name.
+    #
+    # Counter: A producer was created from a valid config.
+    "arroyo.producer.config_reload_loaded",
+    # Counter: A config was rejected and the running config kept.
+    # Tagged by source (initial, push) and reason.
+    "arroyo.producer.config_reload_rejected",
+    # Counter: A changed config was handed to the reload worker.
+    "arroyo.producer.config_reload_accepted",
+    # Counter: A pushed config was the same as the running one.
+    "arroyo.producer.config_reload_unchanged",
+    # Counter: A new config went live.
+    "arroyo.producer.config_reload_applied",
+    # Counter: A pending config was replaced before it went live.
+    "arroyo.producer.config_reload_superseded",
+    # Counter: The new client could not reach a broker. Retried until it can.
+    "arroyo.producer.config_reload_probe_failed",
+    # Counter: A message was rejected because the reload buffer was full.
+    "arroyo.producer.config_reload_buffer_full",
+    # Counter: A buffered message could not be handed to the new client.
+    "arroyo.producer.config_reload_replay_failed",
+    # Counter: The old client did not drain within drain_timeout.
+    "arroyo.producer.config_reload_drain_timeout",
+    # Counter: Messages dropped with the old client after a drain timeout.
+    "arroyo.producer.config_reload_purged_messages",
+    # Gauge: Number of configs that went live so far.
+    "arroyo.producer.config_reload_generation",
+    # Gauge: 1 while a config is waiting to go live, 0 otherwise.
+    "arroyo.producer.config_reload_pending",
+    # Time: How long a config took from being pushed to going live.
+    "arroyo.producer.config_reload_latency_ms",
+    # Time: How long the new client took to reach a broker.
+    "arroyo.producer.config_reload_probe_ms",
+    # Time: Probe attempts until the new client reached a broker.
+    "arroyo.producer.config_reload_probe_attempts",
+    # Time: How long it took to drain the old client.
+    "arroyo.producer.config_reload_drain_ms",
+    # Time: Messages buffered while the old client drained.
+    "arroyo.producer.config_reload_buffered_messages",
 ]

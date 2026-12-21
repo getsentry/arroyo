@@ -66,3 +66,6 @@ path = "rust-arroyo/examples/reloading_producer.rs"
 name = "transform_and_produce_pull"
 path = "rust-arroyo/examples/transform_and_produce_pull.rs"
 required-features = ["pull"]
+
+[workspace]
+members = [".", "rust-arroyo-py"]
