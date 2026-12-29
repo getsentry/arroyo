@@ -76,7 +76,7 @@ class Unfold(
                     )
                 )
 
-            if store_remaining_messages == False:
+            if not store_remaining_messages:
                 try:
                     self.__next_step.submit(next_message)
                 except MessageRejected:
